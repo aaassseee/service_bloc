@@ -73,3 +73,6 @@ fabric.properties
 
 # local planning notes
 implementation_plan.md
+
+# DevTools settings are generated locally by the Flutter DevTools extensions
+devtools_options.yaml

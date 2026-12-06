@@ -128,22 +128,23 @@ abstract class Pagination<PageType, ResponseData> {
     _pending = null;
   }
 
-  /// Commits [requestedPage] as the new committed page after a successful
-  /// request and drops the overlay.
-  void _commitPage(PageType requestedPage) {
+  /// Computes [hasNextPage] for a completed [responseData] without committing
+  /// it.
+  ///
+  /// The value is computed before the request commits anything, so a throwing
+  /// [onUpdateHasNextPage] cannot leave a committed page without its
+  /// [hasNextPage] value.
+  bool _nextHasNextPage(ResponseData responseData) =>
+      onUpdateHasNextPage(responseData);
+
+  /// Commits [requestedPage] and [hasNextPage] as the new committed page values
+  /// after a successful request and drops the overlay.
+  void _commitPage(PageType requestedPage, bool hasNextPage) {
     _committed = _PaginationSnapshot<PageType>(
       page: requestedPage,
-      hasNextPage: _committed.hasNextPage,
+      hasNextPage: hasNextPage,
     );
     _pending = null;
-  }
-
-  /// Private function for update has next page when request is completed.
-  void _updateHasNextPage(ResponseData responseData) {
-    _committed = _PaginationSnapshot<PageType>(
-      page: _committed.page,
-      hasNextPage: onUpdateHasNextPage(responseData),
-    );
   }
 }
 
@@ -210,6 +211,12 @@ abstract class PaginationResponseData<ResponseData> {
     PaginationResponseDataReset? onReloadResetResponseData,
   })  : _initialData = initialData,
         _committed = initialData,
+        // [PaginationResponseDataReset] is declared as a `FutureOr` but the
+        // reset callback is intentionally invoked synchronously (see
+        // [_beginResetOverlay]), so an asynchronous callback is rejected here.
+        // Supporting asynchronous resets also requires guarding the reset
+        // overlay preparation, otherwise a superseded reload could re-install
+        // its stale reset data.
         onReloadResetResponseData = (onReloadResetResponseData ??
             () => initialData) as ResponseData Function();
 
@@ -251,13 +258,20 @@ abstract class PaginationResponseData<ResponseData> {
   final PaginationResponseDataMigration<ResponseData> onMergingResponseData;
 
   /// Function for implementation of resetting [_committed] when event is
-  /// [PaginationReload]
-  final PaginationResponseDataReset<ResponseData> onReloadResetResponseData;
+  /// [PaginationReload].
+  ///
+  /// The callback is invoked synchronously, so the reset overlay can be prepared
+  /// without an `await` (see the constructor cast and [_beginResetOverlay]).
+  final ResponseData Function() onReloadResetResponseData;
 
   /// Prepares a reload reset overlay: computes the reset data without
   /// committing it.
-  FutureOr<void> _beginResetOverlay() async {
-    _pendingData = await onReloadResetResponseData();
+  ///
+  /// [onReloadResetResponseData] is synchronous (see the constructor cast), so
+  /// the overlay is installed without an `await` and cannot be interleaved by a
+  /// superseding event.
+  void _beginResetOverlay() {
+    _pendingData = onReloadResetResponseData();
     _hasPendingData = true;
   }
 
@@ -437,9 +451,9 @@ abstract class PaginationServiceBloc<
   /// [PaginationReload]. The reset is only committed when the request succeeds,
   /// so a cancelled or failed reload rolls back to the previous state.
   @mustCallSuper
-  FutureOr<void> onReloadReset() async {
+  FutureOr<void> onReloadReset() {
     _pagination._beginReload();
-    await _paginationResponseData._beginResetOverlay();
+    _paginationResponseData._beginResetOverlay();
     _pendingIsFirstLoaded = true;
   }
 
@@ -459,7 +473,7 @@ abstract class PaginationServiceBloc<
     // `await` and even when the transformer does not cancel the emitter.
     final version = ++_requestVersion;
 
-    bool isCurrent() => version == _requestVersion && !emit.isDone;
+    bool isStillCurrent() => version == _requestVersion && !emit.isDone;
 
     try {
       final responseData = await onPaginationRequest(event, requestedPage);
@@ -469,23 +483,23 @@ abstract class PaginationServiceBloc<
       // and leave every overlay and committed value untouched: the replacement
       // request owns them, so a cancelled request never advances the page,
       // merges data, or resets previously loaded data.
-      if (!isCurrent()) return;
+      if (!isStillCurrent()) return;
 
-      // Compute the merged data before committing it. The merge / reset
-      // callbacks are user supplied and may be asynchronous, so a newer request
-      // can commit while this one is awaiting them. Committing only after the
-      // second check keeps the page and its data advancing together: a
-      // superseded request can neither append stale data nor advance the page
-      // without its data.
+      // Evaluate every user supplied callback before committing anything: the
+      // merge callback may be asynchronous, so a newer request can commit while
+      // this one awaits it, and either callback may throw. Committing only after
+      // the second check keeps the page, its data and `hasNextPage` advancing
+      // together: a superseded request can neither append stale data nor
+      // advance the page without its data.
+      final hasNextPage = _pagination._nextHasNextPage(responseData);
       final mergedData = isReload
           ? await _paginationResponseData._mergedReloadReset(responseData)
           : await _paginationResponseData._mergedWith(responseData);
 
-      if (!isCurrent()) return;
+      if (!isStillCurrent()) return;
 
       _paginationResponseData._commit(mergedData);
-      _pagination._commitPage(requestedPage);
-      _pagination._updateHasNextPage(responseData);
+      _pagination._commitPage(requestedPage, hasNextPage);
       _committedIsFirstLoaded = false;
       _pendingIsFirstLoaded = null;
 
@@ -495,7 +509,7 @@ abstract class PaginationServiceBloc<
       // A request that failed while still current: discard every prepared
       // overlay so all exposed values fall back to the committed (previous)
       // state, and the request can be retried with the same page.
-      if (!isCurrent()) return;
+      if (!isStillCurrent()) return;
       _pagination._clearPending();
       _paginationResponseData._clearResetOverlay();
       _pendingIsFirstLoaded = null;

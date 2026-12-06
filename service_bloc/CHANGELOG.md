@@ -7,11 +7,11 @@
   failed reload rolls back to the previously loaded data instead of wiping it. The
   in-progress (`ServiceLoadInProgress`) view still reflects the pending page / reset
   as before.
-* fix: the guarantee above also holds when `onMergingResponseData` /
-  `onReloadResetResponseData` are asynchronous. A page number and its data are
-  committed together and only after the merge completes, so a superseded request
-  can neither append stale data on top of a newer page nor advance the page
-  without its data.
+* fix: the guarantee above also holds when `onMergingResponseData` is
+  asynchronous. A page number, its `hasNextPage` value and its data are committed
+  together and only after the merge completes, so a superseded request can neither
+  append stale data on top of a newer page nor advance the page without its data.
+  (`onReloadResetResponseData` is always invoked synchronously.)
 * note: overlapping event transformers such as `bloc_concurrency`'s `concurrent`
   are not supported by `PaginationServiceBloc`; two events in flight at the same
   time resolve to the same next page. Use `droppable` (the default), `sequential`

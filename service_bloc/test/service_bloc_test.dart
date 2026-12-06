@@ -1284,9 +1284,9 @@ void main() {
 
     test('superseded request with an async merge never appends stale data',
         () async {
-      final mergeDelay = MergeDelay();
+      final mergeGate = MergeGate();
       final bloc = RestartablePaginationBloc(
-        responseData: SlowMergeListResponseData(mergeDelay),
+        responseData: GatedMergeListResponseData(mergeGate),
       );
 
       bloc.add(const SampleServicePaginationSuccessRequested('param'));
@@ -1295,8 +1295,8 @@ void main() {
       await flush();
       expect(bloc.paginationResponseData.mergedData, firstPageResponse);
 
-      // page 1 resolves, but its merge stays in flight for a while
-      mergeDelay.value = const Duration(milliseconds: 40);
+      // page 1 resolves, but its merge is held open
+      mergeGate.hold();
       bloc.add(const SampleServicePaginationSuccessRequested('param'));
       await flush();
       expect(bloc.pagination.page, 1); // in-progress target
@@ -1308,7 +1308,7 @@ void main() {
       expect(bloc.pagination.page, 1); // still the overlay
 
       // supersede it while the merge is pending: page 1 is retried, not skipped
-      mergeDelay.value = Duration.zero;
+      // (the gate is one-shot, so the replacement merge completes normally)
       bloc.add(const SampleServicePaginationSuccessRequested('param'));
       await flush();
       expect(bloc.requestedPages, [0, 1, 1]);
@@ -1319,13 +1319,62 @@ void main() {
       expect(bloc.paginationResponseData.mergedData,
           [...firstPageResponse, '20', '21']);
 
-      // the discarded merge must never append its data afterwards
-      await Future<void>.delayed(const Duration(milliseconds: 80));
+      // releasing the discarded merge must not append its stale data
+      mergeGate.release();
       await flush();
       expect(bloc.paginationResponseData.mergedData,
           [...firstPageResponse, '20', '21']);
       expect(bloc.pagination.page, 1);
       expect(bloc.pagination.hasNextPage, true);
+
+      await bloc.close();
+    });
+
+    test('superseded reload with an async merge keeps the committed data',
+        () async {
+      final mergeGate = MergeGate();
+      final bloc = RestartablePaginationBloc(
+        responseData: GatedMergeListResponseData(mergeGate),
+      );
+
+      bloc.add(const SampleServicePaginationSuccessRequested('param'));
+      await flush();
+      bloc.completeRequest(0, firstPageResponse);
+      await flush();
+
+      // reload: the reset overlay is visible, but its merge is held open
+      mergeGate.hold();
+      bloc.add(const SampleServicePaginationReloadRequested('param'));
+      await flush();
+      expect(bloc.pagination.page, 0); // reset page overlay
+      expect(bloc.paginationResponseData.mergedData,
+          isEmpty); // reset overlay data
+      expect(bloc.isFirstLoaded, true);
+
+      bloc.completeRequest(1, secondPageResponse);
+      await flush();
+      expect(
+          bloc.paginationResponseData.mergedData, isEmpty); // not committed yet
+
+      // supersede it with a page request while the reload merge is pending
+      bloc.add(const SampleServicePaginationSuccessRequested('param'));
+      await flush();
+      expect(bloc.requestedPages, [0, 0, 1]); // reset page, then the next page
+      expect(bloc.pagination.page, 1);
+      expect(bloc.isFirstLoaded, false);
+
+      bloc.completeRequest(2, secondPageResponse);
+      await flush();
+      expect(bloc.paginationResponseData.mergedData,
+          [...firstPageResponse, ...secondPageResponse]);
+
+      // releasing the discarded reload merge must not replace the data with the
+      // reset data
+      mergeGate.release();
+      await flush();
+      expect(bloc.paginationResponseData.mergedData,
+          [...firstPageResponse, ...secondPageResponse]);
+      expect(bloc.pagination.page, 1);
 
       await bloc.close();
     });
@@ -1712,26 +1761,50 @@ class RestartablePaginationBloc extends PaginationServiceBloc<
       _pending[index].completeError(error);
 }
 
-/// Mutable holder so a test can change the merge delay of an in-flight request.
-class MergeDelay {
-  /// Amount of time the merge callback takes to complete.
-  Duration value = Duration.zero;
+/// One-shot gate for holding an asynchronous merge open in a test.
+///
+/// [hold] arms the gate, the next [wait] takes it, and [release] lets that merge
+/// complete. Later merges are not gated, so a replacement request can commit
+/// while the held merge is still in flight. Nothing depends on wall-clock time.
+class MergeGate {
+  Completer<void>? _armed;
+  Completer<void>? _taken;
+
+  /// Holds the next merge that runs.
+  void hold() => _armed = Completer<void>();
+
+  /// Completes when the held merge is released, or immediately when the gate is
+  /// not armed.
+  Future<void> wait() {
+    final armed = _armed;
+    if (armed == null) return Future<void>.value();
+    _armed = null; // one-shot: only the first merge is held
+    _taken = armed;
+    return armed.future;
+  }
+
+  /// Releases the held merge, if there is one.
+  void release() {
+    final taken = _taken;
+    _taken = null;
+    if (taken != null && !taken.isCompleted) taken.complete();
+  }
 }
 
-/// [PaginationResponseData] whose merge callback is asynchronous and whose delay
-/// can be changed while requests are in flight.
-class SlowMergeListResponseData extends PaginationResponseData<List<String>> {
-  SlowMergeListResponseData(this.mergeDelay)
+/// [PaginationResponseData] whose merge callback awaits a [MergeGate], so a test
+/// can keep a merge in flight deterministically.
+class GatedMergeListResponseData extends PaginationResponseData<List<String>> {
+  GatedMergeListResponseData(this.mergeGate)
       : super(
           initialData: const [],
           onMergingResponseData: (previousResponseData, responseData) async {
-            await Future<void>.delayed(mergeDelay.value);
+            await mergeGate.wait();
             return [...previousResponseData, ...responseData];
           },
         );
 
-  /// Delay applied before every merge completes.
-  final MergeDelay mergeDelay;
+  /// Gate which controls when a merge completes.
+  final MergeGate mergeGate;
 }
 
 /// [RestartablePaginationBloc] equivalent for cursor based pagination, using a
