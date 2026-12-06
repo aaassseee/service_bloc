@@ -151,6 +151,13 @@ class OpenLibraryAuthorSearchServiceBloc extends PaginationServiceBloc<
 }
 ```
 
+> [!NOTE]
+> `PaginationServiceBloc` is safe to use with
+> [bloc_concurrency](https://pub.dev/packages/bloc_concurrency)'s `restartable`
+> transformer. A page is only committed when its request succeeds, so a request
+> cancelled by a newer event (or one that fails) is retried with the same page
+> number instead of permanently skipping a page.
+
 ## Live Template
 
 Generating boilerplate for service bloc

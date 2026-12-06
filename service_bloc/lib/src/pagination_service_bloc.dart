@@ -44,7 +44,8 @@ abstract class Pagination<PageType, ResponseData> {
     required this.onReloadResetPage,
     required this.onUpdateHasNextPage,
   })  : _initialPage = initialPage,
-        _page = initialPage;
+        _page = initialPage,
+        _pendingPage = initialPage;
 
   /// Initial page number / id for pagination service.
   final PageType _initialPage;
@@ -52,11 +53,26 @@ abstract class Pagination<PageType, ResponseData> {
   /// Getter for initial page number / id.
   PageType get initialPage => _initialPage;
 
-  /// Current page number / id for pagination service.
+  /// Committed page number / id for pagination service. This is the last page
+  /// whose request completed successfully. It is intentionally not incremented
+  /// until a request succeeds so that a cancelled request never corrupts it.
   PageType _page;
 
+  /// Target page number / id prepared for the in-flight request. Only used to
+  /// report the target through [page] while the request is in progress.
+  PageType _pendingPage;
+
+  /// Whether [_pendingPage] currently holds a prepared (in-flight) target. A
+  /// dedicated flag is required because [PageType] may itself be nullable (for
+  /// example cursor based pagination uses `String?`), so a `null` page cannot
+  /// be used to represent "no pending page".
+  bool _hasPendingPage = false;
+
   /// Getter for current page number / id.
-  PageType get page => _page;
+  ///
+  /// Returns the in-flight target while a request is being processed, otherwise
+  /// the committed page.
+  PageType get page => _hasPendingPage ? _pendingPage : _page;
 
   /// Has next page boolean flag which is useful for preventing requests when
   /// there are no data left on server.
@@ -76,14 +92,40 @@ abstract class Pagination<PageType, ResponseData> {
 
   /// Private function for internal use when [PaginationServiceBloc.onPreRequest]
   /// second service call.
+  ///
+  /// Prepares the next page for the in-flight request without committing it.
+  /// The target is derived from the committed [_page], so it is idempotent when
+  /// a request is retried after being cancelled or failing.
   void _pageIncrement(ResponseData responseData) {
-    _page = onIncreasePage(page, responseData);
+    _pendingPage = onIncreasePage(_page, responseData);
+    _hasPendingPage = true;
+  }
+
+  /// Private function for committing a successfully requested page as the new
+  /// committed page.
+  ///
+  /// The committed page only advances on success so that a request which is
+  /// cancelled (e.g. by `bloc_concurrency`'s `restartable` transformer) or fails
+  /// never causes a page to be skipped.
+  void _commitPage(PageType requestedPage) {
+    _page = requestedPage;
+    _hasPendingPage = false;
+  }
+
+  /// Private function for discarding the pending page when the current request
+  /// fails, so a retry starts from the committed page again.
+  ///
+  /// This must not be called for a *superseded* request, because the newer
+  /// request already owns a fresh pending page.
+  void _rollbackPendingPage() {
+    _hasPendingPage = false;
   }
 
   /// Private function for reset page data when [PaginationServiceBloc] with
   /// [PaginationReload].
   void _onReloadReset() {
     _reloadResetPage();
+    _hasPendingPage = false;
     _hasNextPage = true;
   }
 
@@ -303,7 +345,7 @@ abstract class PaginationServiceBloc<
   FutureOr<void> onPreRequest(
       PaginationServiceRequestedEvent event, Emitter<ServiceState> emit) async {
     if (event is PaginationReload) {
-      onReloadReset();
+      await onReloadReset();
     } else {
       if (!_isFirstLoaded) {
         _pagination._pageIncrement(_paginationResponseData.mergedData);
@@ -316,9 +358,9 @@ abstract class PaginationServiceBloc<
   /// Function for implementation of resetting bloc fields when event is
   /// [PaginationReloadServiceRequested]
   @mustCallSuper
-  FutureOr<void> onReloadReset() {
+  FutureOr<void> onReloadReset() async {
     _pagination._onReloadReset();
-    _paginationResponseData._reloadResetResponseData();
+    await _paginationResponseData._reloadResetResponseData();
     _isFirstLoaded = true;
   }
 
@@ -327,8 +369,21 @@ abstract class PaginationServiceBloc<
   @protected
   FutureOr<void> onRequest(
       PaginationServiceRequestedEvent event, Emitter<ServiceState> emit) async {
+    // Capture the page for this invocation. Covers first load (committed page),
+    // reload (reset page) and increment (pending page).
+    final requestedPage = _pagination.page;
     try {
-      final responseData = await onPaginationRequest(event, _pagination.page);
+      final responseData = await onPaginationRequest(event, requestedPage);
+
+      // A newer event superseded this one (e.g. `bloc_concurrency`'s
+      // `restartable` transformer), or the bloc was closed. Discard the stale
+      // result: do not commit the page, update hasNextPage, merge data or emit.
+      // Do not touch the pending page either, the newer request already owns a
+      // fresh one. Committed state stays consistent so the replacement request
+      // re-derives the same page instead of skipping it.
+      if (emit.isDone) return;
+
+      _pagination._commitPage(requestedPage);
       _isFirstLoaded = false;
       _pagination._updateHasNextPage(responseData);
 
@@ -337,6 +392,10 @@ abstract class PaginationServiceBloc<
       emit(ServiceLoadSuccess<PaginationServiceRequestedEvent, ResponseData>(
           event: event, data: _paginationResponseData.mergedData));
     } catch (error) {
+      // A request that failed while still current: revert the pending page so a
+      // retry starts from the committed page (same page number) again.
+      if (emit.isDone) return;
+      _pagination._rollbackPendingPage();
       emit(ServiceLoadFailure<PaginationServiceRequestedEvent>(
           event: event, error: error));
     }

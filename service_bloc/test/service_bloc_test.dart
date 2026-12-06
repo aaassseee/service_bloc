@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:bloc/src/bloc.dart';
+import 'package:bloc_concurrency/bloc_concurrency.dart';
 import 'package:bloc_test/bloc_test.dart';
 import 'package:equatable/equatable.dart';
 import 'package:service_bloc/service_bloc.dart';
@@ -1034,6 +1035,63 @@ void main() {
       );
     });
   });
+
+  group('restartable cancellation', () {
+    Future<void> flush() async {
+      for (var i = 0; i < 20; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+    }
+
+    test('cancelled request does not skip a page', () async {
+      final bloc = RestartablePaginationBloc();
+
+      // 1) first page commits normally
+      bloc.add(const SampleServicePaginationSuccessRequested('param'));
+      await flush();
+      expect(bloc.pagination.page, 0); // in-progress target
+      bloc.completeRequest(0, firstPageResponse);
+      await flush();
+      expect(bloc.pagination.page, 0); // committed page 0
+      expect(bloc.paginationResponseData.mergedData, firstPageResponse);
+      expect(bloc.isFirstLoaded, false);
+
+      // 2) request page 1 ...
+      bloc.add(const SampleServicePaginationSuccessRequested('param'));
+      await flush();
+      expect(bloc.pagination.page, 1);
+
+      // 3) ... supersede it before it completes (restartable cancels #1)
+      bloc.add(const SampleServicePaginationSuccessRequested('param'));
+      await flush();
+      expect(bloc.requestedPages, [0, 1, 1]); // replacement re-requests page 1
+      expect(bloc.pagination.page, 1); // pending preserved by the live request
+
+      // 4) completing the cancelled request must not merge stale data / advance
+      bloc.completeRequest(1, const ['stale']);
+      await flush();
+      expect(bloc.paginationResponseData.mergedData, firstPageResponse);
+      expect(bloc.pagination.page, 1);
+
+      // 5) completing the live request commits page 1
+      bloc.completeRequest(2, secondPageResponse);
+      await flush();
+      expect(bloc.paginationResponseData.mergedData,
+          [...firstPageResponse, ...secondPageResponse]);
+      expect(bloc.pagination.page, 1);
+      expect(bloc.isFirstLoaded, false);
+
+      // 6) the next request continues at page 2 — nothing is skipped forever
+      bloc.add(const SampleServicePaginationSuccessRequested('param'));
+      await flush();
+      expect(bloc.requestedPages, [0, 1, 1, 2]);
+      expect(bloc.pagination.page, 2);
+
+      bloc.completeRequest(3, const []);
+      await flush();
+      await bloc.close();
+    });
+  });
 }
 
 class ServiceError extends Error with EquatableMixin {
@@ -1336,3 +1394,37 @@ class SampleCursorBasedPaginationObjectServiceBloc
     throw ServiceError();
   }
 }
+
+/// Test bloc whose pagination requests only complete when the test explicitly
+/// completes them. Combined with [restartable] it deterministically reproduces
+/// a superseding event cancelling an in-flight page request.
+class RestartablePaginationBloc extends PaginationServiceBloc<
+    SampleServicePaginationRequestedBase, List<String>, num> {
+  RestartablePaginationBloc()
+      : super(
+          pagination: NumberBasedPagination(
+            onUpdateHasNextPage: (responseData) => responseData.isNotEmpty,
+          ),
+          paginationResponseData: PaginationListResponseData(),
+          eventTransformer: restartable<SampleServicePaginationRequestedBase>(),
+        );
+
+  /// Pages that [onPaginationRequest] was called with, in call order.
+  final requestedPages = <num>[];
+
+  final _pending = <Completer<List<String>>>[];
+
+  @override
+  FutureOr<List<String>> onPaginationRequest(
+      SampleServicePaginationRequestedBase event, num page) {
+    requestedPages.add(page);
+    final completer = Completer<List<String>>();
+    _pending.add(completer);
+    return completer.future;
+  }
+
+  /// Completes the request at [index] (see [requestedPages] order).
+  void completeRequest(int index, List<String> data) =>
+      _pending[index].complete(data);
+}
+

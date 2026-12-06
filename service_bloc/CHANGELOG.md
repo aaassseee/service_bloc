@@ -1,3 +1,10 @@
+## 4.0.2
+
+* fix: pagination no longer skips a page when an in-flight request is cancelled by
+  `bloc_concurrency`'s `restartable` transformer. The page is now committed only on
+  success, so a cancelled or failed request is retried with the same page number
+  instead of permanently advancing (and corrupting) the pagination.
+
 ## 4.0.1
 
 * [#4] on reload reset should use initial page
