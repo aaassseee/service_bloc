@@ -18,6 +18,30 @@ typedef PageReset<PageType> = PageType Function();
 typedef PageUpdateHasNextPage<ResponseData> = bool Function(
     ResponseData responseData);
 
+/// Immutable snapshot of a pagination's page values. Used both as the committed
+/// value and as an in-flight overlay, so the pagination can "roll back" simply by
+/// discarding the overlay reference.
+@immutable
+class _PaginationSnapshot<PageType> {
+  const _PaginationSnapshot({required this.page, required this.hasNextPage});
+
+  /// The page number / id of this snapshot.
+  final PageType page;
+
+  /// Whether there are more pages after [page].
+  final bool hasNextPage;
+}
+
+/// Immutable snapshot of the pagination response data. Used both as the
+/// committed value and as an in-flight overlay (reload reset).
+@immutable
+class _PaginationResponseSnapshot<ResponseData> {
+  const _PaginationResponseSnapshot(this.data);
+
+  /// The merged response data of this snapshot.
+  final ResponseData data;
+}
+
 /// Base pagination class implemented with delegate class style. [Pagination]
 /// handles all page modification.
 abstract class Pagination<PageType, ResponseData> {
@@ -44,8 +68,10 @@ abstract class Pagination<PageType, ResponseData> {
     required this.onReloadResetPage,
     required this.onUpdateHasNextPage,
   })  : _initialPage = initialPage,
-        _page = initialPage,
-        _pendingPage = initialPage;
+        _committed = _PaginationSnapshot<PageType>(
+          page: initialPage,
+          hasNextPage: true,
+        );
 
   /// Initial page number / id for pagination service.
   final PageType _initialPage;
@@ -53,43 +79,24 @@ abstract class Pagination<PageType, ResponseData> {
   /// Getter for initial page number / id.
   PageType get initialPage => _initialPage;
 
-  /// Committed page number / id for pagination service. This is the last page
-  /// whose request completed successfully. It is intentionally not modified
-  /// until a request succeeds so that a cancelled or failed request never
-  /// corrupts it.
-  PageType _page;
+  /// Immutable committed snapshot of the page values. It is only replaced when a
+  /// request succeeds so that a cancelled or failed request never corrupts it.
+  _PaginationSnapshot<PageType> _committed;
 
-  /// Page number / id reported through [page] while a request is in progress.
-  /// It is only an overlay; it becomes committed through [_commitPage] when the
-  /// request succeeds, and is discarded otherwise.
-  PageType _pendingPage;
-
-  /// Whether [_pendingPage] currently holds a prepared (in-flight) page. A
-  /// dedicated flag is required because [PageType] may itself be nullable (for
-  /// example cursor based pagination uses `String?`), so a `null` page cannot
-  /// be used to represent "no pending page".
-  bool _hasPendingPage = false;
+  /// Immutable in-flight overlay snapshot. When present it is reported through
+  /// [page] and [hasNextPage]; when the request is cancelled or fails it is
+  /// simply discarded (set to `null`) which rolls back to [_committed].
+  _PaginationSnapshot<PageType>? _pending;
 
   /// Getter for current page number / id.
   ///
   /// Returns the in-flight page while a request is being processed, otherwise
   /// the committed page.
-  PageType get page => _hasPendingPage ? _pendingPage : _page;
-
-  /// Has next page boolean flag which is useful for preventing requests when
-  /// there are no data left on server. This is the committed value.
-  bool _hasNextPage = true;
-
-  /// Overlay value for [hasNextPage] reported while a reload request is in
-  /// progress (a reload always resets the flag to `true`).
-  bool _pendingHasNextPage = true;
-
-  /// Whether [_pendingHasNextPage] is currently applied to [hasNextPage].
-  bool _hasPendingHasNextPage = false;
+  PageType get page => _pending != null ? _pending!.page : _committed.page;
 
   /// Getter for has next page boolean flag.
   bool get hasNextPage =>
-      _hasPendingHasNextPage ? _pendingHasNextPage : _hasNextPage;
+      _pending != null ? _pending!.hasNextPage : _committed.hasNextPage;
 
   /// Injection function for implementing page increment.
   final PageIncrement<PageType, ResponseData> onIncreasePage;
@@ -100,44 +107,50 @@ abstract class Pagination<PageType, ResponseData> {
   /// Injection function for implementing update has next page.
   final PageUpdateHasNextPage<ResponseData> onUpdateHasNextPage;
 
-  /// Prepares the next page for an increment request without committing it.
+  /// Prepares the next page for an increment request as an overlay without
+  /// committing it.
   ///
-  /// The target is derived from the committed [_page], so it is idempotent when
-  /// a request is retried after being cancelled or failing.
+  /// The target is derived from the committed page, so it is idempotent when a
+  /// request is retried after being cancelled or failing.
   void _beginIncrement(ResponseData committedData) {
-    _pendingPage = onIncreasePage(_page, committedData);
-    _hasPendingPage = true;
-    _hasPendingHasNextPage = false;
+    _pending = _PaginationSnapshot<PageType>(
+      page: onIncreasePage(_committed.page, committedData),
+      hasNextPage: _committed.hasNextPage,
+    );
   }
 
-  /// Prepares a reload request. The page is reset to [onReloadResetPage] as an
-  /// overlay and [hasNextPage] is reported as `true`, but nothing is committed
-  /// until the request succeeds.
+  /// Prepares a reload request. The page is reset to [onReloadResetPage] and
+  /// [hasNextPage] is reported as `true`, but nothing is committed until the
+  /// request succeeds.
   void _beginReload() {
-    _pendingPage = onReloadResetPage();
-    _hasPendingPage = true;
-    _pendingHasNextPage = true;
-    _hasPendingHasNextPage = true;
+    _pending = _PaginationSnapshot<PageType>(
+      page: onReloadResetPage(),
+      hasNextPage: true,
+    );
   }
 
   /// Discards any prepared (in-flight) overlay. Called when a request fails so
   /// [page] and [hasNextPage] fall back to the committed values.
   void _clearPending() {
-    _hasPendingPage = false;
-    _hasPendingHasNextPage = false;
+    _pending = null;
   }
 
   /// Commits [requestedPage] as the new committed page after a successful
-  /// request and drops the page overlay.
+  /// request and drops the overlay.
   void _commitPage(PageType requestedPage) {
-    _page = requestedPage;
-    _hasPendingPage = false;
-    _hasPendingHasNextPage = false;
+    _committed = _PaginationSnapshot<PageType>(
+      page: requestedPage,
+      hasNextPage: _committed.hasNextPage,
+    );
+    _pending = null;
   }
 
   /// Private function for update has next page when request is completed.
   void _updateHasNextPage(ResponseData responseData) {
-    _hasNextPage = onUpdateHasNextPage(responseData);
+    _committed = _PaginationSnapshot<PageType>(
+      page: _committed.page,
+      hasNextPage: onUpdateHasNextPage(responseData),
+    );
   }
 }
 
@@ -203,71 +216,71 @@ abstract class PaginationResponseData<ResponseData> {
     required this.onMergingResponseData,
     PaginationResponseDataReset? onReloadResetResponseData,
   })  : _initialData = initialData,
-        _mergedData = initialData,
+        _committed = _PaginationResponseSnapshot<ResponseData>(initialData),
         onReloadResetResponseData = (onReloadResetResponseData ??
             () => initialData) as ResponseData Function();
 
-  /// Initial response data which is used for resetting the [_mergedData].
+  /// Initial response data which is used for resetting the committed data.
   final ResponseData _initialData;
 
   /// Getter for initial response data.
   ResponseData get initialData => _initialData;
 
-  /// Merged response data which is used for storing all response data. Every
-  /// page response data should be merged with [_mergedData] within
-  /// [onMergingResponseData]. This is the committed value.
-  ResponseData _mergedData;
+  /// Immutable committed snapshot of the merged response data. It is only
+  /// replaced when a request succeeds so a cancelled or failed request never
+  /// corrupts it.
+  _PaginationResponseSnapshot<ResponseData> _committed;
 
-  /// Overlay response data reported through [mergedData] while a reload request
-  /// is in progress. It is only committed through [_commitReloadReset] when the
-  /// request succeeds, and is discarded otherwise.
-  late ResponseData _pendingReloadData;
-
-  /// Whether [_pendingReloadData] is currently applied to [mergedData].
-  bool _hasPendingReload = false;
+  /// Immutable in-flight overlay snapshot used during a reload (holds the reset
+  /// data). Discarded (set to `null`) to roll back to [_committed].
+  _PaginationResponseSnapshot<ResponseData>? _pending;
 
   /// Getter for merged response data.
   ///
   /// Returns the in-flight (reload) data while a reload is being processed,
   /// otherwise the committed data.
   ResponseData get mergedData =>
-      _hasPendingReload ? _pendingReloadData : _mergedData;
+      _pending != null ? _pending!.data : _committed.data;
 
   /// Getter for the committed merged response data, ignoring any in-flight
   /// overlay. Page increments must be based on this value.
-  ResponseData get committedData => _mergedData;
+  ResponseData get committedData => _committed.data;
 
   /// Function for implementation of merging response data. All data merging
   /// must be done within this function.
   final PaginationResponseDataMigration<ResponseData> onMergingResponseData;
 
-  /// Function for implementation of resetting [_mergedData] when event is
+  /// Function for implementation of resetting [_committed] when event is
   /// [PaginationReloadServiceRequested]
   final PaginationResponseDataReset<ResponseData> onReloadResetResponseData;
 
   /// Prepares a reload overlay: computes the reset data without committing it.
   FutureOr<void> _beginReload() async {
-    _pendingReloadData = await onReloadResetResponseData();
-    _hasPendingReload = true;
+    _pending = _PaginationResponseSnapshot<ResponseData>(
+        await onReloadResetResponseData());
   }
 
   /// Discards any reload overlay so [mergedData] falls back to the committed
   /// data. Called when a request fails.
   void _clearPendingReload() {
-    _hasPendingReload = false;
+    _pending = null;
   }
 
   /// Commits a successful increment/first-load request by merging its response
   /// into the committed data.
   FutureOr<void> _mergeResponseData(ResponseData responseData) async {
-    _mergedData = await onMergingResponseData(_mergedData, responseData);
+    _committed = _PaginationResponseSnapshot<ResponseData>(
+        await onMergingResponseData(_committed.data, responseData));
+    _pending = null;
   }
 
   /// Commits a successful reload request by merging its response into the reset
   /// overlay and promoting the result to the committed data.
   FutureOr<void> _commitReloadReset(ResponseData responseData) async {
-    _mergedData = await onMergingResponseData(_pendingReloadData, responseData);
-    _hasPendingReload = false;
+    final base = _pending != null ? _pending!.data : _committed.data;
+    _committed = _PaginationResponseSnapshot<ResponseData>(
+        await onMergingResponseData(base, responseData));
+    _pending = null;
   }
 }
 
@@ -346,23 +359,20 @@ abstract class PaginationServiceBloc<
 
   /// Is first loaded boolean flag which is useful for page incrementation when
   /// [PaginationServiceRequested] is added. This is the committed value.
-  bool _isFirstLoaded = true;
+  bool _committedIsFirstLoaded = true;
 
-  /// Overlay value for [isFirstLoaded] reported while a reload request is in
-  /// progress (a reload behaves like a first load).
-  bool _pendingIsFirstLoaded = true;
-
-  /// Whether [_pendingIsFirstLoaded] is currently applied to [isFirstLoaded].
-  bool _hasPendingIsFirstLoaded = false;
+  /// In-flight overlay value for [isFirstLoaded] reported while a reload request
+  /// is in progress (a reload behaves like a first load). Discarded (set to
+  /// `null`) to roll back to [_committedIsFirstLoaded].
+  bool? _pendingIsFirstLoaded;
 
   /// Getter for is first loaded boolean flag
-  bool get isFirstLoaded =>
-      _hasPendingIsFirstLoaded ? _pendingIsFirstLoaded : _isFirstLoaded;
+  bool get isFirstLoaded => _pendingIsFirstLoaded ?? _committedIsFirstLoaded;
 
   /// Overrode [add] function from [Bloc] to prevent
   ///
   /// * A [StateError] will be thrown if non [PaginationReloadServiceRequested]
-  /// events is getting added when [_hasNextPage] is false.
+  /// events is getting added when [hasNextPage] is false.
   @override
   void add(PaginationServiceRequestedEvent event) {
     // if request is not a reload request and there is no more data in server.
@@ -384,19 +394,19 @@ abstract class PaginationServiceBloc<
       PaginationServiceRequestedEvent event, Emitter<ServiceState> emit) async {
     if (event is PaginationReload) {
       await onReloadReset();
-    } else if (!_isFirstLoaded) {
+    } else if (!_committedIsFirstLoaded) {
       // Increment: base on committed data and prepare the next page as an
       // overlay. Dropping any stale reload overlay ensures a cancelled reload is
       // correctly superseded by appending to the committed data.
       _paginationResponseData._clearPendingReload();
       _pagination._beginIncrement(_paginationResponseData.committedData);
-      _hasPendingIsFirstLoaded = false;
+      _pendingIsFirstLoaded = null;
     } else {
       // First load: nothing to reset or increment, but make sure no stale
       // overlay from a previously cancelled request leaks into this request.
       _paginationResponseData._clearPendingReload();
       _pagination._clearPending();
-      _hasPendingIsFirstLoaded = false;
+      _pendingIsFirstLoaded = null;
     }
 
     return super.onPreRequest(event, emit);
@@ -410,7 +420,6 @@ abstract class PaginationServiceBloc<
     _pagination._beginReload();
     await _paginationResponseData._beginReload();
     _pendingIsFirstLoaded = true;
-    _hasPendingIsFirstLoaded = true;
   }
 
   /// Function for handling pagination request.
@@ -440,8 +449,8 @@ abstract class PaginationServiceBloc<
       } else {
         await _paginationResponseData._mergeResponseData(responseData);
       }
-      _isFirstLoaded = false;
-      _hasPendingIsFirstLoaded = false;
+      _committedIsFirstLoaded = false;
+      _pendingIsFirstLoaded = null;
 
       emit(ServiceLoadSuccess<PaginationServiceRequestedEvent, ResponseData>(
           event: event, data: _paginationResponseData.mergedData));
@@ -452,7 +461,7 @@ abstract class PaginationServiceBloc<
       if (emit.isDone) return;
       _pagination._clearPending();
       _paginationResponseData._clearPendingReload();
-      _hasPendingIsFirstLoaded = false;
+      _pendingIsFirstLoaded = null;
       emit(ServiceLoadFailure<PaginationServiceRequestedEvent>(
           event: event, error: error));
     }
