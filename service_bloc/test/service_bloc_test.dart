@@ -1091,6 +1091,120 @@ void main() {
       await flush();
       await bloc.close();
     });
+
+    test('cancelled first load restarts from the first page', () async {
+      final bloc = RestartablePaginationBloc();
+
+      // first load in flight
+      bloc.add(const SampleServicePaginationSuccessRequested('param'));
+      await flush();
+      expect(bloc.requestedPages, [0]);
+      expect(bloc.pagination.page, 0);
+
+      // supersede it before it completes; still a first load -> page 0 again
+      bloc.add(const SampleServicePaginationSuccessRequested('param'));
+      await flush();
+      expect(bloc.requestedPages, [0, 0]);
+
+      // completing the cancelled request must be ignored
+      bloc.completeRequest(0, const ['stale']);
+      await flush();
+      expect(bloc.paginationResponseData.mergedData, isEmpty);
+      expect(bloc.isFirstLoaded, true);
+
+      // completing the live request commits the first page exactly once
+      bloc.completeRequest(1, firstPageResponse);
+      await flush();
+      expect(bloc.paginationResponseData.mergedData, firstPageResponse);
+      expect(bloc.pagination.page, 0);
+      expect(bloc.isFirstLoaded, false);
+
+      await bloc.close();
+    });
+
+    test('cancelled reload keeps data and continues pagination', () async {
+      final bloc = RestartablePaginationBloc();
+
+      // load two pages
+      bloc.add(const SampleServicePaginationSuccessRequested('param'));
+      await flush();
+      bloc.completeRequest(0, firstPageResponse);
+      await flush();
+      bloc.add(const SampleServicePaginationSuccessRequested('param'));
+      await flush();
+      bloc.completeRequest(1, secondPageResponse);
+      await flush();
+      expect(bloc.pagination.page, 1);
+      expect(bloc.paginationResponseData.mergedData,
+          [...firstPageResponse, ...secondPageResponse]);
+
+      // start a reload; it shows the reset overlay while in progress
+      bloc.add(const SampleServicePaginationReloadRequested('param'));
+      await flush();
+      expect(bloc.requestedPages.last, 0); // reload requests the reset page
+      expect(bloc.pagination.page, 0); // reset page overlay
+      expect(bloc.paginationResponseData.mergedData, isEmpty); // reset data overlay
+      expect(bloc.isFirstLoaded, true); // reload behaves like a first load
+
+      // supersede the reload with a normal page request before it completes
+      bloc.add(const SampleServicePaginationSuccessRequested('param'));
+      await flush();
+      // the reload is rolled back: pagination continues from committed page 1
+      expect(bloc.requestedPages.last, 2);
+      expect(bloc.pagination.page, 2);
+      expect(bloc.paginationResponseData.mergedData,
+          [...firstPageResponse, ...secondPageResponse]); // data preserved
+      expect(bloc.isFirstLoaded, false);
+
+      // completing the cancelled reload must be ignored (no reset, no merge)
+      final reloadIndex = bloc.requestedPages.length - 2;
+      bloc.completeRequest(reloadIndex, const ['should-be-ignored']);
+      await flush();
+      expect(bloc.paginationResponseData.mergedData,
+          [...firstPageResponse, ...secondPageResponse]);
+
+      // completing the live page request commits page 2
+      bloc.completeRequest(bloc.requestedPages.length - 1, const ['20', '21']);
+      await flush();
+      expect(bloc.paginationResponseData.mergedData,
+          [...firstPageResponse, ...secondPageResponse, '20', '21']);
+      expect(bloc.pagination.page, 2);
+
+      await bloc.close();
+    });
+
+    test('failed reload rolls back to the committed state', () async {
+      final bloc = RestartablePaginationBloc();
+
+      // load two pages
+      bloc.add(const SampleServicePaginationSuccessRequested('param'));
+      await flush();
+      bloc.completeRequest(0, firstPageResponse);
+      await flush();
+      bloc.add(const SampleServicePaginationSuccessRequested('param'));
+      await flush();
+      bloc.completeRequest(1, secondPageResponse);
+      await flush();
+      expect(bloc.pagination.page, 1);
+
+      // start a reload and fail it (no superseding event)
+      bloc.add(const SampleServicePaginationReloadRequested('param'));
+      await flush();
+      expect(bloc.pagination.page, 0); // reset overlay while in progress
+      expect(bloc.paginationResponseData.mergedData, isEmpty);
+
+      bloc.failRequest(bloc.requestedPages.length - 1, Exception('boom'));
+      await flush();
+
+      // rolled back to the previously loaded state
+      expect(bloc.paginationResponseData.mergedData,
+          [...firstPageResponse, ...secondPageResponse]);
+      expect(bloc.pagination.page, 1); // committed page restored
+      expect(bloc.isFirstLoaded, false);
+      expect(bloc.state, isA<ServiceLoadFailure>());
+
+      await bloc.close();
+    });
   });
 }
 
@@ -1426,5 +1540,9 @@ class RestartablePaginationBloc extends PaginationServiceBloc<
   /// Completes the request at [index] (see [requestedPages] order).
   void completeRequest(int index, List<String> data) =>
       _pending[index].complete(data);
+
+  /// Fails the request at [index] (see [requestedPages] order).
+  void failRequest(int index, Object error) =>
+      _pending[index].completeError(error);
 }
 
