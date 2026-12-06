@@ -151,6 +151,19 @@ class OpenLibraryAuthorSearchServiceBloc extends PaginationServiceBloc<
 }
 ```
 
+> [!NOTE]
+> `PaginationServiceBloc` is safe to use with
+> [bloc_concurrency](https://pub.dev/packages/bloc_concurrency)'s `restartable`
+> transformer. A page is only committed when its request succeeds, so a request
+> cancelled by a newer event (or one that fails) is retried with the same page
+> number instead of permanently skipping a page.
+>
+> Overlapping transformers are **not** supported: with
+> [bloc_concurrency](https://pub.dev/packages/bloc_concurrency)'s `concurrent`
+> two events can be in flight at the same time and both would resolve to the same
+> next page, duplicating a page and skipping the following one. Use `droppable`
+> (the default), `sequential` or `restartable` instead.
+
 ## Live Template
 
 Generating boilerplate for service bloc
